@@ -186,5 +186,16 @@
             length="8343796"
             type="application/octet-stream" />
     </item>
+    <item>
+        <title>TokenUse 1.4.6</title>
+        <sparkle:version>24</sparkle:version>
+        <sparkle:shortVersionString>1.4.6</sparkle:shortVersionString>
+        <pubDate>Mon, 30 Nov 2026 09:54:23 +0000</pubDate>
+        <enclosure
+            url="https://github.com/zhangsubo/token-use/releases/download/v1.4.6/TokenUse.zip"
+            sparkle:edSignature="8ze15QPQYdJD32vboszSFQe9mi7fOufjv4b/2aIPhx/PCCbGhRM5MXYJ+YfcM6xc58dyNyh9gNUJ3MYsnL9jCQ=="
+            length="8402164"
+            type="application/octet-stream" />
+    </item>
   </channel>
 </rss>
