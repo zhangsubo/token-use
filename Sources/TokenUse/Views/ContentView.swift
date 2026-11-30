@@ -1110,7 +1110,9 @@ private struct AccountQuotaCard: View {
                 } else if let single = account.quotaWindows.first {
                     QuotaWindowRow(window: single, providerAccent: accent)
                 }
-            } else if let err = account.quotaError, !err.isEmpty {
+            }
+
+            if let err = account.quotaError, !err.isEmpty {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.circle")
                         .font(.system(size: 10.5))
@@ -1121,13 +1123,14 @@ private struct AccountQuotaCard: View {
                         .lineLimit(2)
                 }
             } else if let msg = account.quotaStatusMessage, !msg.isEmpty {
+                let isWarning = msg.contains("失败") || msg.contains("离线快照")
                 HStack(spacing: 5) {
-                    Image(systemName: "info.circle")
+                    Image(systemName: isWarning ? "exclamationmark.triangle" : "info.circle")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.white.opacity(0.45))
+                        .foregroundStyle(isWarning ? .orange.opacity(0.9) : .white.opacity(0.45))
                     Text(msg)
                         .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.52))
+                        .foregroundStyle(isWarning ? .orange.opacity(0.88) : .white.opacity(0.52))
                         .lineLimit(2)
                 }
             }

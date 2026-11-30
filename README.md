@@ -9,7 +9,7 @@ macOS 屏幕边缘毛玻璃组件，支持 **Codex、MiMo Token Plan、Kimi Code
 ## 核心功能
 
 - **6 大平台 × 多账号配额 + 官方计费跨端对账**：
-  - **OpenAI Codex**：自动读取 `$CODEX_HOME` / `~/.codex`、托管备份目录与 CC Switch 多账号，支持**一键切换系统当前活跃 Codex 账号**（自动安全备份原 `auth.json`），并发拉取 `/wham/usage`（5h / 7d / Code Review 7d 实时配额与 Credits 余额）、`/wham/rate-limit-reset-credits`（**重置券逐张过期倒计时 + 距到期完整 48 小时自动发送 macOS 原生系统通知提醒账号与当前用量 %**）与 `/wham/usage/daily-token-usage-breakdown`（**近 30 天 Desktop / CLI / Web / VS Code / Code Review 跨端占比 + 分模型每日/30d Credits 明细**），兼容 API Key 组织账单查询，并支持解压扫描 `archived_sessions/*.jsonl.zst`
+  - **OpenAI Codex**：内置原生浏览器 OAuth 2.0 PKCE 登录与独立账号托管库（自动同步 `$CODEX_HOME` / `~/.codex`），支持**一键切换系统当前活跃 Codex 账号**（自动安全备份原 `auth.json`），并发拉取 `/wham/usage`（5h / 7d / Code Review 7d 实时配额与 Credits 余额）、`/wham/rate-limit-reset-credits`（**重置券逐张过期倒计时 + 距到期完整 48 小时自动发送 macOS 原生系统通知提醒账号与当前用量 %**）与 `/wham/usage/daily-token-usage-breakdown`（**近 30 天 Desktop / CLI / Web / VS Code / Code Review 跨端占比 + 分模型每日/30d Credits 明细**），兼容 API Key 组织账单查询，并支持解压扫描 `archived_sessions/*.jsonl.zst`
   - **Xiaomi MiMo Token Plan**：**零配置免登识别 Xiaomi MiMo 桌面端会话**自动换取控制台与桌面会员双票据（智能区分通行证过期与未开通套餐，并保留多账号隔离 WebView 登录），并发拉取月度/计划 Token Plan 额度、账户现金余额、桌面会员周限额，以及 `/api/v1/usage`、`/usage/token-plan/list`、`/usage/detail/list` **套餐内 + 按量计费分模型每日账单与联网搜索次数**（月初自动补查上月明细），合并去重 `mimocode.db` 与桌面端 Orca 数据库
   - **Moonshot Kimi Code**：兼容 OAuth、`sk-kimi-...` API Key、Moonshot 开放平台 `sk-...` Key 与 `kimi-auth` 网页会话多账号，自动扫描 `~/.kimi-code` 与 **Kimi Desktop（`daimon-share`）** 会话（过滤 `usageScope=session` 防双计），同时查询 `/coding/v1/usages`、`/coding/v1/models` 与 Web 多场景 `GetUsages`（5h 并发窗口、7d 周限额、**月度全站共享池 vs Coding 池跨场景差额**及已授权模型清单）
   - **MiniMax Token Plan / Coding Plan**：自动记忆国内（`minimaxi.com`）与国际版（`minimax.io`）可用站点，级联查询 `/v1/token_plan/remains`、Coding Plan **全量模型池（通用文本 / 语音 / 视频 / 图像 / 音乐）**、账户可用现金余额与 `/account/amount` **官方分模型计费 Token / 调用次数 / 扣费金额账单**，原生解析 MiniMax Code (`mcode`) `~/.minimax/v2/sessions` 与跨客户端日志
@@ -43,7 +43,7 @@ macOS 屏幕边缘毛玻璃组件，支持 **Codex、MiMo Token Plan、Kimi Code
 
 ### 方式一：从 Release 下载（推荐）
 
-[下载最新版本 v1.4.5 (TokenUse.zip)](https://github.com/zhangsubo/token-use/releases/latest) · [查看所有版本](https://github.com/zhangsubo/token-use/releases)
+[下载最新版本 v1.4.6 (TokenUse.zip)](https://github.com/zhangsubo/token-use/releases/latest) · [查看所有版本](https://github.com/zhangsubo/token-use/releases)
 
 1. 下载 `TokenUse.zip` 并解压得到 `TokenUse.app`
 2. 将 `TokenUse.app` 移动到 `~/Applications/` 或 `/Applications/`
@@ -72,7 +72,7 @@ TOKENUSE_DEBUG=1 swift run
 `build.sh` 支持注入版本号与构建号（CI 自动传入）：
 
 ```bash
-MARKETING_VERSION=1.4.5 BUILD_NUMBER=1 ./build.sh
+MARKETING_VERSION=1.4.6 BUILD_NUMBER=1 ./build.sh
 ```
 
 ## 项目结构
@@ -143,7 +143,7 @@ token-use/
 ## 发布流程
 
 ```bash
-git tag v1.4.5
+git tag v1.4.6
 git push origin main --tags
 ```
 

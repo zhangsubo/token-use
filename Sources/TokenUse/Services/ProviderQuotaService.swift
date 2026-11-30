@@ -72,11 +72,22 @@ actor ProviderQuotaService {
         dynamicAntigravityModelNames
     }
 
+    func invalidateCodexTokenCache(for accountId: String? = nil) {
+        if let accountId {
+            cachedAccessTokens.removeValue(forKey: accountId)
+        } else {
+            for key in cachedAccessTokens.keys where key.contains("codex") {
+                cachedAccessTokens.removeValue(forKey: key)
+            }
+        }
+    }
+
     /// 并发拉取所有已启用账号的在线套餐额度
     func fetchAllQuotas(
         accounts: [ProviderAccountConfig],
         ephemeralSecrets: [String: String],
-        offlineCodexSnapshots: [String: OfflineCodexRateLimit]
+        offlineCodexSnapshots: [String: OfflineCodexRateLimit],
+        activeCodexAccountIds: Set<String> = []
     ) async -> [String: ProviderQuotaResult] {
         // 先探测一次本机运行中的 Antigravity Language Server（支持 App / CLI / IDE）
         let liveAntigravity = await probeRunningAntigravityServers()
@@ -89,6 +100,7 @@ actor ProviderQuotaService {
                         for: account,
                         ephemeralSecrets: ephemeralSecrets,
                         offlineCodexSnapshots: offlineCodexSnapshots,
+                        activeCodexAccountIds: activeCodexAccountIds,
                         liveAntigravity: liveAntigravity
                     )
                     return (account.id, res)
@@ -135,6 +147,7 @@ actor ProviderQuotaService {
         for account: ProviderAccountConfig,
         ephemeralSecrets: [String: String],
         offlineCodexSnapshots: [String: OfflineCodexRateLimit],
+        activeCodexAccountIds: Set<String>,
         liveAntigravity: [LiveAntigravityStatus]
     ) async -> ProviderQuotaResult {
         switch account.provider {
@@ -142,7 +155,8 @@ actor ProviderQuotaService {
             return await fetchCodexQuota(
                 account: account,
                 ephemeralSecrets: ephemeralSecrets,
-                offlineSnapshots: offlineCodexSnapshots
+                offlineSnapshots: offlineCodexSnapshots,
+                isActiveSystemAccount: activeCodexAccountIds.contains(account.id)
             )
         case .mimo:
             return await fetchMiMoQuota(account: account, ephemeralSecrets: ephemeralSecrets)
@@ -166,10 +180,17 @@ actor ProviderQuotaService {
     private func fetchCodexQuota(
         account: ProviderAccountConfig,
         ephemeralSecrets: [String: String],
-        offlineSnapshots: [String: OfflineCodexRateLimit]
+        offlineSnapshots: [String: OfflineCodexRateLimit],
+        isActiveSystemAccount: Bool
     ) async -> ProviderQuotaResult {
         if account.authKind == .localOnly {
-            return fallbackCodexOffline(account: account, offlineSnapshots: offlineSnapshots, reason: "仅本地日志模式")
+            return fallbackCodexOffline(
+                account: account,
+                ephemeralSecrets: ephemeralSecrets,
+                offlineSnapshots: offlineSnapshots,
+                isActiveSystemAccount: isActiveSystemAccount,
+                reason: "仅本地日志模式"
+            )
         }
         if account.authKind == .apiKey {
             return await fetchOpenAIAPIBillingQuota(
@@ -211,9 +232,21 @@ actor ProviderQuotaService {
 
             guard (200..<300).contains(statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                let fallback = fallbackCodexOffline(account: account, offlineSnapshots: offlineSnapshots, reason: nil)
-                if !fallback.windows.isEmpty { return fallback }
-                return ProviderQuotaResult(errorMessage: "Codex 配额请求返回 HTTP \(statusCode)")
+                var fallback = fallbackCodexOffline(
+                    account: account,
+                    ephemeralSecrets: ephemeralSecrets,
+                    offlineSnapshots: offlineSnapshots,
+                    isActiveSystemAccount: isActiveSystemAccount,
+                    reason: nil
+                )
+                if !fallback.windows.isEmpty {
+                    fallback.statusMessage = "离线快照（配额接口返回 HTTP \(statusCode)）"
+                    return fallback
+                }
+                return ProviderQuotaResult(
+                    planBadge: fallback.planBadge,
+                    errorMessage: "Codex 配额请求返回 HTTP \(statusCode)"
+                )
             }
 
             var windows: [QuotaWindow] = []
@@ -344,12 +377,21 @@ actor ProviderQuotaService {
                 statusMessage: windows.isEmpty ? "当前套餐暂无滚动速率限制" : nil
             )
         } catch {
-            var fallback = fallbackCodexOffline(account: account, offlineSnapshots: offlineSnapshots, reason: nil)
+            var fallback = fallbackCodexOffline(
+                account: account,
+                ephemeralSecrets: ephemeralSecrets,
+                offlineSnapshots: offlineSnapshots,
+                isActiveSystemAccount: isActiveSystemAccount,
+                reason: nil
+            )
             if !fallback.windows.isEmpty {
                 fallback.statusMessage = "离线快照（在线刷新失败: \(error.localizedDescription)）"
                 return fallback
             }
-            return ProviderQuotaResult(errorMessage: error.localizedDescription)
+            return ProviderQuotaResult(
+                planBadge: fallback.planBadge,
+                errorMessage: error.localizedDescription
+            )
         }
     }
 
@@ -530,7 +572,9 @@ actor ProviderQuotaService {
     ) async -> ProviderQuotaResult {
         let offline = fallbackCodexOffline(
             account: account,
+            ephemeralSecrets: ephemeralSecrets,
             offlineSnapshots: offlineSnapshots,
+            isActiveSystemAccount: false,
             reason: "API Key 按量计费（无 5h/7d 订阅配额窗口）"
         )
         guard let apiKey = (KeychainStore.loadSecret(for: account.id) ?? ephemeralSecrets[account.id])?
@@ -719,6 +763,14 @@ actor ProviderQuotaService {
         return (data, status)
     }
 
+    private func codexWindowDurationLabel(windowMinutes: Int, fallbackLabel: String) -> String {
+        if windowMinutes >= 43_200 { return "月度限额" }
+        if windowMinutes >= 10_080 { return "7d 周限额" }
+        if windowMinutes >= 1_440 { return "24h 日限额" }
+        if windowMinutes > 0 { return "5h 窗口" }
+        return fallbackLabel
+    }
+
     private func buildCodexQuotaWindow(
         _ winDict: [String: Any],
         idPrefix: String,
@@ -733,13 +785,7 @@ actor ProviderQuotaService {
                 : nil)
         let winSec = intValue(winDict["limit_window_seconds"])
         let winMin = winSec > 0 ? Int(round(Double(winSec) / 60.0)) : 0
-        let durationLabel: String = {
-            if winMin >= 43_200 { return "月度限额" }
-            if winMin >= 10_080 { return "7d 周限额" }
-            if winMin >= 1_440 { return "24h 日限额" }
-            if winMin > 0 { return "5h 窗口" }
-            return fallbackLabel
-        }()
+        let durationLabel = codexWindowDurationLabel(windowMinutes: winMin, fallbackLabel: fallbackLabel)
         let finalLabel = featurePrefix.map { "\($0) · \(durationLabel)" } ?? durationLabel
         return QuotaWindow(
             id: idPrefix,
@@ -750,36 +796,120 @@ actor ProviderQuotaService {
         )
     }
 
+    private func resolveLocalCodexPlanBadge(
+        account: ProviderAccountConfig,
+        ephemeralSecrets: [String: String]
+    ) -> String? {
+        if let liveAccess = ephemeralSecrets["\(account.id).live_access"],
+           let plan = AccountDiscoveryService.extractChatGPTPlanTypeFromJWT(liveAccess),
+           let badge = formatCodexPlanBadge(plan) {
+            return badge
+        }
+
+        if account.source == .manual,
+           let raw = KeychainStore.loadSecret(for: account.id)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            if let data = raw.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let tokens = (json["tokens"] as? [String: Any]) ?? json
+                let plan = AccountDiscoveryService.extractChatGPTPlanTypeFromJWT(tokens["id_token"] as? String)
+                    ?? AccountDiscoveryService.extractChatGPTPlanTypeFromJWT(tokens["access_token"] as? String)
+                if let plan, let badge = formatCodexPlanBadge(plan) {
+                    return badge
+                }
+            }
+            if raw.hasPrefix("eyJ"),
+               let plan = AccountDiscoveryService.extractChatGPTPlanTypeFromJWT(raw),
+               let badge = formatCodexPlanBadge(plan) {
+                return badge
+            }
+        }
+
+        guard let credPath = account.credentialFilePath,
+              let root = AccountDiscoveryService.readJSONDictionary(at: URL(fileURLWithPath: credPath)) else {
+            return nil
+        }
+
+        if let tokens = root["tokens"] as? [String: Any] {
+            let plan = AccountDiscoveryService.extractChatGPTPlanTypeFromJWT(tokens["id_token"] as? String)
+                ?? AccountDiscoveryService.extractChatGPTPlanTypeFromJWT(tokens["access_token"] as? String)
+            if let plan, let badge = formatCodexPlanBadge(plan) {
+                return badge
+            }
+        }
+
+        return nil
+    }
+
     private func fallbackCodexOffline(
         account: ProviderAccountConfig,
+        ephemeralSecrets: [String: String],
         offlineSnapshots: [String: OfflineCodexRateLimit],
+        isActiveSystemAccount: Bool,
         reason: String?
     ) -> ProviderQuotaResult {
+        if account.authKind == .apiKey {
+            return ProviderQuotaResult(
+                planBadge: "API 按量",
+                statusMessage: reason ?? "API Key 按量计费（无 5h/7d 订阅配额窗口）"
+            )
+        }
+
+        let localPlanBadge = resolveLocalCodexPlanBadge(account: account, ephemeralSecrets: ephemeralSecrets)
+        let normalizedExt = account.externalAccountId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
         let snap: OfflineCodexRateLimit? = {
-            if let ext = account.externalAccountId, let matched = offlineSnapshots[ext] {
-                return matched
+            if let ext = normalizedExt, !ext.isEmpty {
+                if let matched = offlineSnapshots[ext] {
+                    return matched
+                }
+                if isActiveSystemAccount,
+                   let defSnap = offlineSnapshots["__default__"],
+                   defSnap.chatgptAccountId == nil || defSnap.chatgptAccountId == ext {
+                    return defSnap
+                }
+                return nil
             }
-            return offlineSnapshots["__default__"]
+            if account.authKind == .localOnly || isActiveSystemAccount {
+                return offlineSnapshots["__default__"]
+            }
+            return nil
         }()
 
         guard let snap else {
-            return ProviderQuotaResult(statusMessage: reason ?? "已启用本地会话统计")
+            return ProviderQuotaResult(
+                planBadge: localPlanBadge,
+                statusMessage: reason ?? "已启用本地会话统计"
+            )
         }
 
+        let now = Date()
         var windows: [QuotaWindow] = []
-        if let p = snap.primaryUsedPercent {
+        if let p = snap.primaryUsedPercent,
+           snap.primaryResetAt == nil || (snap.primaryResetAt ?? .distantPast) > now {
+            let label = codexWindowDurationLabel(
+                windowMinutes: snap.primaryWindowMinutes ?? 0,
+                fallbackLabel: "5h 窗口"
+            )
             windows.append(QuotaWindow(
-                id: "codex.5h",
-                label: "5h 窗口",
+                id: "codex.primary",
+                label: label,
                 usedPercent: p,
                 detailText: String(format: "剩余 %.0f%%", max(0, 100 - p)),
                 resetAt: snap.primaryResetAt
             ))
         }
-        if let s = snap.secondaryUsedPercent {
+        if let s = snap.secondaryUsedPercent,
+           snap.secondaryResetAt == nil || (snap.secondaryResetAt ?? .distantPast) > now {
+            let label = codexWindowDurationLabel(
+                windowMinutes: snap.secondaryWindowMinutes ?? 0,
+                fallbackLabel: "7d 周限额"
+            )
             windows.append(QuotaWindow(
-                id: "codex.7d",
-                label: "7d 周限额",
+                id: "codex.secondary",
+                label: label,
                 usedPercent: s,
                 detailText: String(format: "剩余 %.0f%%", max(0, 100 - s)),
                 resetAt: snap.secondaryResetAt
@@ -787,7 +917,7 @@ actor ProviderQuotaService {
         }
 
         return ProviderQuotaResult(
-            planBadge: snap.planType.flatMap(formatCodexPlanBadge),
+            planBadge: snap.planType.flatMap(formatCodexPlanBadge) ?? localPlanBadge,
             windows: windows,
             statusMessage: reason ?? "来自本地会话缓存快照"
         )
@@ -952,7 +1082,7 @@ actor ProviderQuotaService {
             )
         }
 
-        // 4. 自动发现账号：重新读取磁盘文件（防止外部 CLI 已轮换 token）
+        // 4. 自动发现账号：重新读取磁盘文件（auth.json / managed-codex-homes/*/auth.json）
         guard let credPath = account.credentialFilePath else {
             throw QuotaError.missingCredential("缺少 Codex OAuth 凭证路径")
         }
@@ -961,38 +1091,6 @@ actor ProviderQuotaService {
             throw QuotaError.missingCredential("无法读取 \(fileURL.lastPathComponent)")
         }
 
-        // Case A: ~/.cc-switch/codex_oauth_auth.json
-        if var accountsMap = root["accounts"] as? [String: Any],
-           let lookupKey = account.credentialLookupKey,
-           var entry = accountsMap[lookupKey] as? [String: Any] {
-            guard let refreshToken = entry["refresh_token"] as? String, !refreshToken.isEmpty else {
-                throw QuotaError.missingCredential("codex_oauth_auth 缺少 refresh_token")
-            }
-            let chatgptAcctId = (entry["chatgpt_account_id"] as? String)
-                ?? (entry["account_id"] as? String)
-                ?? account.externalAccountId
-            let refreshed = try await refreshOpenAIToken(refreshToken: refreshToken)
-            if let newRefresh = refreshed.refreshToken, !newRefresh.isEmpty {
-                entry["refresh_token"] = newRefresh
-            }
-            if let newIdToken = refreshed.idToken, !newIdToken.isEmpty {
-                entry["id_token"] = newIdToken
-            }
-            entry["token_updated_at_ms"] = Int(Date().timeIntervalSince1970 * 1000)
-            accountsMap[lookupKey] = entry
-            root["accounts"] = accountsMap
-            writeJSONAtomically(root, to: fileURL, permissions: 0o600)
-
-            let exp = AccountDiscoveryService.extractJWTExpiration(refreshed.accessToken) ?? now.addingTimeInterval(3500)
-            cachedAccessTokens[account.id] = (refreshed.accessToken, exp)
-            return ResolvedCodexAuth(
-                accessToken: refreshed.accessToken,
-                chatgptAccountId: chatgptAcctId ?? AccountDiscoveryService.extractChatGPTAccountIdFromJWT(refreshed.accessToken),
-                email: (entry["email"] as? String) ?? AccountDiscoveryService.extractEmailFromJWT(refreshed.idToken)
-            )
-        }
-
-        // Case B: ~/.codex/auth.json
         if var tokens = root["tokens"] as? [String: Any] {
             if let access = tokens["access_token"] as? String,
                let exp = AccountDiscoveryService.extractJWTExpiration(access),
@@ -1018,52 +1116,20 @@ actor ProviderQuotaService {
             root["tokens"] = tokens
             root["last_refresh"] = ISO8601DateFormatter().string(from: Date())
             writeJSONAtomically(root, to: fileURL, permissions: 0o600)
-
-            let exp = AccountDiscoveryService.extractJWTExpiration(refreshed.accessToken) ?? now.addingTimeInterval(3500)
-            cachedAccessTokens[account.id] = (refreshed.accessToken, exp)
-            return ResolvedCodexAuth(
-                accessToken: refreshed.accessToken,
-                chatgptAccountId: (tokens["account_id"] as? String) ?? account.externalAccountId,
-                email: AccountDiscoveryService.extractEmailFromJWT(refreshed.idToken ?? refreshed.accessToken)
+            let resolvedAcctId = (tokens["account_id"] as? String)
+                ?? account.externalAccountId
+                ?? AccountDiscoveryService.extractChatGPTAccountIdFromJWT(refreshed.accessToken)
+            CodexAccountSwitchService.mirrorUpdatedAuthIfNeeded(
+                root: root,
+                writtenURL: fileURL,
+                chatgptAccountId: resolvedAcctId
             )
-        }
-
-        // Case C: ~/.cc-switch/codex-login-stash.json
-        if var logins = root["logins"] as? [String: Any],
-           let lookupKey = account.credentialLookupKey,
-           var loginObj = logins[lookupKey] as? [String: Any],
-           var tokens = loginObj["tokens"] as? [String: Any] {
-            if let access = tokens["access_token"] as? String,
-               let exp = AccountDiscoveryService.extractJWTExpiration(access),
-               exp > now.addingTimeInterval(60) {
-                cachedAccessTokens[account.id] = (access, exp)
-                return ResolvedCodexAuth(
-                    accessToken: access,
-                    chatgptAccountId: (tokens["account_id"] as? String) ?? account.externalAccountId,
-                    email: AccountDiscoveryService.extractEmailFromJWT(tokens["id_token"] as? String)
-                )
-            }
-            guard let refresh = tokens["refresh_token"] as? String, !refresh.isEmpty else {
-                throw QuotaError.missingCredential("stash 缺少 refresh_token")
-            }
-            let refreshed = try await refreshOpenAIToken(refreshToken: refresh)
-            tokens["access_token"] = refreshed.accessToken
-            if let newRefresh = refreshed.refreshToken, !newRefresh.isEmpty {
-                tokens["refresh_token"] = newRefresh
-            }
-            if let newId = refreshed.idToken, !newId.isEmpty {
-                tokens["id_token"] = newId
-            }
-            loginObj["tokens"] = tokens
-            logins[lookupKey] = loginObj
-            root["logins"] = logins
-            writeJSONAtomically(root, to: fileURL, permissions: 0o600)
 
             let exp = AccountDiscoveryService.extractJWTExpiration(refreshed.accessToken) ?? now.addingTimeInterval(3500)
             cachedAccessTokens[account.id] = (refreshed.accessToken, exp)
             return ResolvedCodexAuth(
                 accessToken: refreshed.accessToken,
-                chatgptAccountId: (tokens["account_id"] as? String) ?? account.externalAccountId,
+                chatgptAccountId: resolvedAcctId,
                 email: AccountDiscoveryService.extractEmailFromJWT(refreshed.idToken ?? refreshed.accessToken)
             )
         }
@@ -1089,7 +1155,8 @@ actor ProviderQuotaService {
         guard (200..<300).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let accessToken = json["access_token"] as? String, !accessToken.isEmpty else {
-            throw QuotaError.authFailed("Codex Token 刷新失败 (HTTP \(status))")
+            let hint = (status == 400 || status == 401) ? " · 请重新登录该账号" : ""
+            throw QuotaError.authFailed("Codex Token 刷新失败 (HTTP \(status))\(hint)")
         }
         return (
             accessToken: accessToken,
@@ -1157,7 +1224,7 @@ actor ProviderQuotaService {
             }
         }
 
-        // 2. 磁盘凭证文件（auth.json / codex_oauth_auth.json / codex-login-stash.json / managed-codex-homes）
+        // 2. 磁盘凭证文件（auth.json / managed-codex-homes/*/auth.json）
         guard let credPath = account.credentialFilePath else {
             throw QuotaError.missingCredential("该 Codex 账号没有可导出的 OAuth 凭证文件")
         }
@@ -1166,43 +1233,6 @@ actor ProviderQuotaService {
             throw QuotaError.missingCredential("无法读取凭证文件: \(fileURL.lastPathComponent)")
         }
 
-        // Case A: ~/.cc-switch/codex_oauth_auth.json
-        if var accountsMap = root["accounts"] as? [String: Any],
-           let lookupKey = account.credentialLookupKey,
-           var entry = accountsMap[lookupKey] as? [String: Any] {
-            guard let refreshToken = entry["refresh_token"] as? String, !refreshToken.isEmpty else {
-                throw QuotaError.missingCredential("codex_oauth_auth 缺少 refresh_token")
-            }
-            let refreshed = try await refreshOpenAIToken(refreshToken: refreshToken)
-            let finalRefresh = refreshed.refreshToken ?? refreshToken
-            let finalIdToken = refreshed.idToken ?? (entry["id_token"] as? String)
-            entry["refresh_token"] = finalRefresh
-            if let finalIdToken { entry["id_token"] = finalIdToken }
-            entry["token_updated_at_ms"] = Int(Date().timeIntervalSince1970 * 1000)
-            accountsMap[lookupKey] = entry
-            root["accounts"] = accountsMap
-            writeJSONAtomically(root, to: fileURL, permissions: 0o600)
-
-            var tokens: [String: Any] = [
-                "access_token": refreshed.accessToken,
-                "refresh_token": finalRefresh,
-            ]
-            if let finalIdToken { tokens["id_token"] = finalIdToken }
-            if let acctId = (entry["chatgpt_account_id"] as? String)
-                ?? (entry["account_id"] as? String)
-                ?? account.externalAccountId
-                ?? AccountDiscoveryService.extractChatGPTAccountIdFromJWT(refreshed.accessToken) {
-                tokens["account_id"] = acctId
-            }
-            return [
-                "auth_mode": "chatgpt",
-                "OPENAI_API_KEY": NSNull(),
-                "tokens": tokens,
-                "last_refresh": ISO8601DateFormatter().string(from: Date()),
-            ]
-        }
-
-        // Case B: auth.json (含 managed-codex-homes/<id>/auth.json)
         if var tokens = root["tokens"] as? [String: Any] {
             let access = tokens["access_token"] as? String
             let exp = AccountDiscoveryService.extractJWTExpiration(access)
@@ -1221,6 +1251,14 @@ actor ProviderQuotaService {
                 root["tokens"] = tokens
                 root["last_refresh"] = ISO8601DateFormatter().string(from: Date())
                 writeJSONAtomically(root, to: fileURL, permissions: 0o600)
+                let resolvedAcctId = (tokens["account_id"] as? String)
+                    ?? account.externalAccountId
+                    ?? AccountDiscoveryService.extractChatGPTAccountIdFromJWT(refreshed.accessToken)
+                CodexAccountSwitchService.mirrorUpdatedAuthIfNeeded(
+                    root: root,
+                    writtenURL: fileURL,
+                    chatgptAccountId: resolvedAcctId
+                )
             }
             if tokens["account_id"] == nil,
                let acctId = account.externalAccountId ?? AccountDiscoveryService.extractChatGPTAccountIdFromJWT(tokens["access_token"] as? String) {
@@ -1231,38 +1269,6 @@ actor ProviderQuotaService {
                 "OPENAI_API_KEY": root["OPENAI_API_KEY"] ?? NSNull(),
                 "tokens": tokens,
                 "last_refresh": (root["last_refresh"] as? String) ?? ISO8601DateFormatter().string(from: Date()),
-            ]
-        }
-
-        // Case C: ~/.cc-switch/codex-login-stash.json
-        if var logins = root["logins"] as? [String: Any],
-           let lookupKey = account.credentialLookupKey,
-           var loginObj = logins[lookupKey] as? [String: Any],
-           var tokens = loginObj["tokens"] as? [String: Any] {
-            let access = tokens["access_token"] as? String
-            let exp = AccountDiscoveryService.extractJWTExpiration(access)
-            if access == nil || exp == nil || exp! <= now.addingTimeInterval(60) {
-                guard let refresh = tokens["refresh_token"] as? String, !refresh.isEmpty else {
-                    throw QuotaError.missingCredential("stash 缺少 refresh_token")
-                }
-                let refreshed = try await refreshOpenAIToken(refreshToken: refresh)
-                tokens["access_token"] = refreshed.accessToken
-                if let newRefresh = refreshed.refreshToken, !newRefresh.isEmpty {
-                    tokens["refresh_token"] = newRefresh
-                }
-                if let newId = refreshed.idToken, !newId.isEmpty {
-                    tokens["id_token"] = newId
-                }
-                loginObj["tokens"] = tokens
-                logins[lookupKey] = loginObj
-                root["logins"] = logins
-                writeJSONAtomically(root, to: fileURL, permissions: 0o600)
-            }
-            return [
-                "auth_mode": "chatgpt",
-                "OPENAI_API_KEY": NSNull(),
-                "tokens": tokens,
-                "last_refresh": ISO8601DateFormatter().string(from: Date()),
             ]
         }
 
@@ -5768,10 +5774,13 @@ actor ProviderQuotaService {
 
 struct OfflineCodexRateLimit: Sendable {
     var timestamp: Date
+    var chatgptAccountId: String? = nil
     var planType: String?
     var primaryUsedPercent: Double?
+    var primaryWindowMinutes: Int? = nil
     var primaryResetAt: Date?
     var secondaryUsedPercent: Double?
+    var secondaryWindowMinutes: Int? = nil
     var secondaryResetAt: Date?
 }
 

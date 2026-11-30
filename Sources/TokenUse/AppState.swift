@@ -16,6 +16,8 @@ final class AppState: ObservableObject {
     @Published var discoveredAccounts: [ProviderAccountConfig] = []
     @Published var activeCodexAccountIds: Set<String> = []
     @Published var switchingAccountId: String? = nil
+    @Published var isLoggingInCodex: Bool = false
+    @Published var codexLoginStatus: String? = nil
     @Published var errorMessage: String?
     @Published var statusMessage: String = "正在初始化..."
     @Published var isLoading: Bool = false
@@ -25,6 +27,7 @@ final class AppState: ObservableObject {
     private let reportManager = ReportManager.shared
 
     private var timer: Timer?
+    private var codexLoginTask: Task<Void, Never>?
     private var hasStarted = false
     private var isRefreshingLocalOnly = false
     private var lastFullSyncAt: Date = .distantPast
@@ -170,6 +173,76 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 启动内置 OpenAI OAuth 2.0 PKCE 浏览器登录并将账号直接保存至 TokenUse 托管库
+    func startCodexOAuthLogin(
+        activateAfterLogin: Bool = false,
+        customLabel: String? = nil,
+        onFinished: (@MainActor (Result<CodexOAuthLoginResult, Error>) -> Void)? = nil
+    ) {
+        guard !isLoggingInCodex else { return }
+        isLoggingInCodex = true
+        codexLoginStatus = "请在浏览器完成 OpenAI 登录授权（等待回调 127.0.0.1:1455）..."
+        errorMessage = nil
+
+        codexLoginTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.codexLoginTask = nil
+                self.isLoggingInCodex = false
+                self.codexLoginStatus = nil
+            }
+            do {
+                let result = try await CodexOAuthLoginService.shared.performBrowserLogin(
+                    activateAfterLogin: activateAfterLogin
+                )
+                if let trimmed = customLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !trimmed.isEmpty {
+                    let existing = SettingsManager.shared.accountOverrides[result.accountId]
+                    try? SettingsManager.shared.updateDiscoveredAccountOverride(
+                        accountID: result.accountId,
+                        customLabel: trimmed,
+                        isEnabled: existing?.isEnabled ?? true,
+                        customLogPath: existing?.customLogPath,
+                        regionOrBaseURL: existing?.regionOrBaseURL,
+                        consoleCookie: nil
+                    )
+                }
+                self.statusMessage = "已登录 Codex 账号: \(result.email ?? "Codex")"
+                self.reloadAccountList()
+                await self.refresh()
+                EdgeWindowManager.shared.showPanel()
+                onFinished?(.success(result))
+            } catch is CancellationError {
+                self.statusMessage = "已取消 Codex 浏览器登录"
+            } catch {
+                self.errorMessage = error.localizedDescription
+                self.statusMessage = "Codex 登录失败"
+                onFinished?(.failure(error))
+            }
+        }
+    }
+
+    /// 取消进行中的 Codex OAuth 浏览器登录
+    func cancelCodexOAuthLogin() {
+        codexLoginTask?.cancel()
+        codexLoginTask = nil
+        isLoggingInCodex = false
+        codexLoginStatus = nil
+    }
+
+    /// 删除 TokenUse 自托管库中的非活跃 Codex 账号（绝不删除 `~/.codex/auth.json`）
+    func deleteManagedCodexAccount(_ account: ProviderAccountConfig) async {
+        do {
+            try CodexAccountSwitchService.deleteManagedAccount(account)
+            SettingsManager.shared.removeAccountOverride(id: account.id)
+            await quotaService.invalidateCodexTokenCache(for: account.id)
+            reloadAccountList()
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     /// 仅重新扫描本机账号列表（供设置页即时反馈使用）
     func reloadAccountList() {
         let settings = SettingsManager.shared
@@ -216,7 +289,8 @@ final class AppState: ObservableObject {
         let quotaResults = await quotaService.fetchAllQuotas(
             accounts: enabledAccounts,
             ephemeralSecrets: bundle.ephemeralSecrets,
-            offlineCodexSnapshots: localUsage.offlineCodexSnapshots
+            offlineCodexSnapshots: localUsage.offlineCodexSnapshots,
+            activeCodexAccountIds: bundle.activeCodexAccountIds
         )
         self.lastQuotaResults = quotaResults
 

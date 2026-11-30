@@ -419,17 +419,32 @@ actor NativeUsageService {
         chatgptAccountId: String?,
         into map: inout [String: OfflineCodexRateLimit]
     ) {
+        if let limitId = rl["limit_id"] as? String,
+           !limitId.isEmpty,
+           limitId.lowercased() != "codex" {
+            return
+        }
+        let normalizedAcctId: String? = {
+            guard let raw = chatgptAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !raw.isEmpty else { return nil }
+            return raw
+        }()
         let primary = rl["primary"] as? [String: Any]
         let secondary = rl["secondary"] as? [String: Any]
+        let primaryWinMin = int(primary?["window_minutes"])
+        let secondaryWinMin = int(secondary?["window_minutes"])
         let snap = OfflineCodexRateLimit(
             timestamp: timestamp,
+            chatgptAccountId: normalizedAcctId,
             planType: rl["plan_type"] as? String,
             primaryUsedPercent: primary?["used_percent"] != nil ? double(primary?["used_percent"]) : nil,
+            primaryWindowMinutes: primaryWinMin > 0 ? primaryWinMin : nil,
             primaryResetAt: unixSecondsDate(primary?["resets_at"]),
             secondaryUsedPercent: secondary?["used_percent"] != nil ? double(secondary?["used_percent"]) : nil,
+            secondaryWindowMinutes: secondaryWinMin > 0 ? secondaryWinMin : nil,
             secondaryResetAt: unixSecondsDate(secondary?["resets_at"])
         )
-        let keys = [chatgptAccountId, "__default__"].compactMap { $0 }
+        let keys = [normalizedAcctId, "__default__"].compactMap { $0 }
         for k in keys {
             if let existing = map[k], existing.timestamp >= timestamp { continue }
             map[k] = snap

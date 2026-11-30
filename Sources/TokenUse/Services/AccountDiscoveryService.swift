@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import SQLite
 
-/// 自动扫描本机已有配置（~/.codex、~/.cc-switch、~/.local/share/mimocode、~/.kimi*、~/.local/share/opencode、~/.gemini/antigravity*）
+/// 自动扫描本机已有配置（~/.codex 与 TokenUse 托管目录、~/.local/share/mimocode、~/.kimi*、~/.local/share/opencode、~/.gemini/antigravity*）
 /// 并与用户在设置页添加/覆盖的多账号配置合并。
 struct DiscoveredAccountBundle: Sendable {
     let allAccounts: [ProviderAccountConfig]
@@ -79,42 +79,9 @@ enum AccountDiscoveryService {
         activeIds: inout Set<String>
     ) {
         var seenChatGPTAccountIds = Set<String>()
-        let ccSwitchNames = loadCCSwitchCodexOAuthNames(home: home)
         let codexHome = CodexAccountSwitchService.codexHomeDirectory(home: home)
 
-        // 1) ~/.cc-switch/codex_oauth_auth.json (主多账号 OAuth 库)
-        let ccOAuthURL = home.appendingPathComponent(".cc-switch/codex_oauth_auth.json")
-        if let root = readJSONDictionary(at: ccOAuthURL),
-           let accountsDict = root["accounts"] as? [String: Any] {
-            let sortedKeys = accountsDict.keys.sorted()
-            for key in sortedKeys {
-                guard let item = accountsDict[key] as? [String: Any] else { continue }
-                let chatgptAcctId = (item["chatgpt_account_id"] as? String)
-                    ?? (item["account_id"] as? String)
-                    ?? key
-                let email = (item["email"] as? String)
-                    ?? extractEmailFromJWT(item["id_token"] as? String)
-                let friendlyName = ccSwitchNames[key] ?? email ?? "Codex (\(chatgptAcctId.prefix(8)))"
-                let id = "auto.codex.oauth.\(shortHash(chatgptAcctId))"
-                seenChatGPTAccountIds.insert(chatgptAcctId)
-
-                let cfg = ProviderAccountConfig(
-                    id: id,
-                    provider: .codex,
-                    label: friendlyName,
-                    source: .autoDiscovered,
-                    authKind: .oauthToken,
-                    isEnabled: true,
-                    externalAccountId: chatgptAcctId,
-                    credentialFilePath: ccOAuthURL.path,
-                    credentialLookupKey: key,
-                    originDescription: "CC Switch"
-                )
-                accounts.append(cfg)
-            }
-        }
-
-        // 2) $CODEX_HOME/auth.json (当前活跃 Codex CLI / Desktop 凭证)
+        // 1) $CODEX_HOME/auth.json (当前活跃 Codex CLI / Desktop 凭证，并自动同步入 TokenUse 自托管库)
         let codexAuthURL = codexHome.appendingPathComponent("auth.json")
         if let root = readJSONDictionary(at: codexAuthURL) {
             if let tokens = root["tokens"] as? [String: Any] {
@@ -126,23 +93,22 @@ enum AccountDiscoveryService {
                     ?? extractChatGPTAccountIdFromJWT(idToken)
                 let email = extractEmailFromJWT(idToken) ?? extractEmailFromJWT(accessToken)
 
-                if let chatgptAcctId, seenChatGPTAccountIds.contains(chatgptAcctId) {
-                    // 若已在 CC Switch 发现同一账号，补充活跃态 access_token 以便免刷新直接调接口，并标记为当前活跃账号
-                    let existingId = "auto.codex.oauth.\(shortHash(chatgptAcctId))"
-                    activeIds.insert(existingId)
-                    if let accessToken, !accessToken.isEmpty {
-                        secrets["\(existingId).live_access"] = accessToken
+                if accessToken != nil || refreshToken != nil {
+                    if let normalizedAcct = chatgptAcctId?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased(),
+                       !normalizedAcct.isEmpty {
+                        seenChatGPTAccountIds.insert(normalizedAcct)
                     }
-                    if let idx = accounts.firstIndex(where: { $0.id == existingId }),
-                       accounts[idx].customLogPath == nil {
-                        accounts[idx].customLogPath = codexHome.path
-                    }
-                } else if (accessToken != nil || refreshToken != nil) {
-                    let keySeed = chatgptAcctId ?? email ?? "default"
-                    let id = "auto.codex.cli.\(shortHash(keySeed))"
+                    let managedURL = CodexAccountSwitchService.syncLiveAuthToManagedStore(liveRoot: root, home: home)
+                    let id = CodexAccountSwitchService.canonicalAccountId(
+                        chatgptAccountId: chatgptAcctId,
+                        fallbackSeed: email ?? "default"
+                    )
                     activeIds.insert(id)
-                    if let chatgptAcctId { seenChatGPTAccountIds.insert(chatgptAcctId) }
-                    if let accessToken { secrets["\(id).live_access"] = accessToken }
+                    if let accessToken, !accessToken.isEmpty {
+                        secrets["\(id).live_access"] = accessToken
+                    }
                     let cfg = ProviderAccountConfig(
                         id: id,
                         provider: .codex,
@@ -151,7 +117,7 @@ enum AccountDiscoveryService {
                         authKind: .oauthToken,
                         isEnabled: true,
                         externalAccountId: chatgptAcctId,
-                        credentialFilePath: codexAuthURL.path,
+                        credentialFilePath: managedURL?.path ?? codexAuthURL.path,
                         originDescription: "~/.codex",
                         customLogPath: codexHome.path
                     )
@@ -184,7 +150,7 @@ enum AccountDiscoveryService {
             }
         }
 
-        // 3) TokenUse 自动托管备份的 Codex 账号目录 (managed-codex-homes/*/auth.json)
+        // 2) TokenUse 自托管多账号目录 (managed-codex-homes/*/auth.json)
         let managedDir = CodexAccountSwitchService.managedHomesDirectory()
         if let folders = try? FileManager.default.contentsOfDirectory(at: managedDir, includingPropertiesForKeys: nil) {
             for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
@@ -198,13 +164,21 @@ enum AccountDiscoveryService {
                 let chatgptAcctId = (tokens["account_id"] as? String)
                     ?? extractChatGPTAccountIdFromJWT(accessToken)
                     ?? extractChatGPTAccountIdFromJWT(idToken)
-                if let chatgptAcctId, seenChatGPTAccountIds.contains(chatgptAcctId) {
+                let normalizedAcct = chatgptAcctId?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if let normalizedAcct, !normalizedAcct.isEmpty,
+                   !seenChatGPTAccountIds.insert(normalizedAcct).inserted {
                     continue
                 }
-                if let chatgptAcctId { seenChatGPTAccountIds.insert(chatgptAcctId) }
                 let email = extractEmailFromJWT(idToken) ?? extractEmailFromJWT(accessToken)
-                let id = "auto.codex.managed.\(shortHash(chatgptAcctId ?? email ?? folder.lastPathComponent))"
-                if let accessToken { secrets["\(id).live_access"] = accessToken }
+                let id = CodexAccountSwitchService.canonicalAccountId(
+                    chatgptAccountId: chatgptAcctId,
+                    fallbackSeed: email ?? folder.lastPathComponent
+                )
+                if let accessToken, !accessToken.isEmpty {
+                    secrets["\(id).live_access"] = accessToken
+                }
                 accounts.append(ProviderAccountConfig(
                     id: id,
                     provider: .codex,
@@ -214,71 +188,10 @@ enum AccountDiscoveryService {
                     isEnabled: true,
                     externalAccountId: chatgptAcctId,
                     credentialFilePath: authFile.path,
-                    originDescription: "已备份账号"
+                    originDescription: "TokenUse 托管"
                 ))
             }
         }
-
-        // 4) ~/.cc-switch/codex-login-stash.json (暂存登录)
-        let stashURL = home.appendingPathComponent(".cc-switch/codex-login-stash.json")
-        if let root = readJSONDictionary(at: stashURL),
-           let logins = root["logins"] as? [String: Any] {
-            for (stashKey, value) in logins {
-                guard let loginObj = value as? [String: Any],
-                      let tokens = loginObj["tokens"] as? [String: Any] else { continue }
-                let idToken = tokens["id_token"] as? String
-                let accessToken = tokens["access_token"] as? String
-                let chatgptAcctId = (tokens["account_id"] as? String)
-                    ?? extractChatGPTAccountIdFromJWT(accessToken)
-                    ?? extractChatGPTAccountIdFromJWT(idToken)
-                if let chatgptAcctId, seenChatGPTAccountIds.contains(chatgptAcctId) {
-                    continue
-                }
-                if let chatgptAcctId { seenChatGPTAccountIds.insert(chatgptAcctId) }
-                let email = extractEmailFromJWT(idToken) ?? extractEmailFromJWT(accessToken)
-                let id = "auto.codex.stash.\(shortHash(chatgptAcctId ?? stashKey))"
-                if let accessToken { secrets["\(id).live_access"] = accessToken }
-                accounts.append(ProviderAccountConfig(
-                    id: id,
-                    provider: .codex,
-                    label: email ?? "Codex 暂存 (\(stashKey.prefix(8)))",
-                    source: .autoDiscovered,
-                    authKind: .oauthToken,
-                    isEnabled: true,
-                    externalAccountId: chatgptAcctId,
-                    credentialFilePath: stashURL.path,
-                    credentialLookupKey: stashKey,
-                    originDescription: "CC Switch Stash"
-                ))
-            }
-        }
-    }
-
-    private static func loadCCSwitchCodexOAuthNames(home: URL) -> [String: String] {
-        let dbURL = home.appendingPathComponent(".cc-switch/cc-switch.db")
-        guard FileManager.default.fileExists(atPath: dbURL.path),
-              let db = try? Connection(dbURL.path, readonly: true) else {
-            return [:]
-        }
-        var map: [String: String] = [:]
-        let sql = "SELECT name, meta FROM providers WHERE app_type = 'codex'"
-        if let stmt = try? db.prepare(sql) {
-            for row in stmt {
-                guard let name = row[0] as? String,
-                      let metaStr = row[1] as? String,
-                      let metaData = metaStr.data(using: .utf8),
-                      let meta = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
-                      let binding = meta["authBinding"] as? [String: Any],
-                      let accountId = binding["accountId"] as? String else {
-                    continue
-                }
-                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    map[accountId] = trimmed
-                }
-            }
-        }
-        return map
     }
 
     // MARK: - 2. MiMo / Kimi / MiniMax Discovery
@@ -1468,6 +1381,16 @@ enum AccountDiscoveryService {
             return nil
         }
         return acct
+    }
+
+    static func extractChatGPTPlanTypeFromJWT(_ jwt: String?) -> String? {
+        guard let payload = decodeJWTPayload(jwt),
+              let auth = payload["https://api.openai.com/auth"] as? [String: Any],
+              let plan = auth["chatgpt_plan_type"] as? String else {
+            return nil
+        }
+        let trimmed = plan.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     static func extractJWTExpiration(_ jwt: String?) -> Date? {

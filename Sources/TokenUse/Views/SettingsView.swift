@@ -356,6 +356,50 @@ struct SettingsView: View {
 
                 Spacer()
 
+                if provider == .codex {
+                    Button {
+                        if appState.isLoggingInCodex {
+                            appState.cancelCodexOAuthLogin()
+                        } else {
+                            appState.startCodexOAuthLogin()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if appState.isLoggingInCodex {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.65)
+                                Text("取消登录")
+                            } else {
+                                Image(systemName: "globe")
+                                Text("浏览器登录")
+                            }
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(
+                            appState.isLoggingInCodex
+                                ? Color.orange.opacity(0.92)
+                                : provider.accentColor
+                        )
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill((appState.isLoggingInCodex ? Color.orange : provider.accentColor).opacity(0.16))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(
+                                            (appState.isLoggingInCodex ? Color.orange : provider.accentColor).opacity(0.38),
+                                            lineWidth: 0.6
+                                        )
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Button {
                     editingAccount = .newManual(provider: provider)
                 } label: {
@@ -374,6 +418,25 @@ struct SettingsView: View {
                     )
                 }
                 .buttonStyle(.plain)
+            }
+
+            if provider == .codex, let loginMsg = appState.codexLoginStatus, !loginMsg.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.7)
+                    Text(loginMsg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(provider.accentColor.opacity(0.14))
+                )
             }
 
             if accounts.isEmpty {
@@ -492,6 +555,18 @@ struct SettingsView: View {
                 .disabled(appState.switchingAccountId != nil)
             }
 
+            if account.provider == .codex && account.authKind == .oauthToken {
+                Button {
+                    appState.startCodexOAuthLogin()
+                } label: {
+                    Text("重登")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(appState.isLoggingInCodex)
+            }
+
             if account.provider == .mimo && (account.authKind != .apiKey || hasCookie) {
                 Button {
                     xiaomiLoginTarget = account
@@ -512,11 +587,19 @@ struct SettingsView: View {
             .buttonStyle(.bordered)
             .controlSize(.mini)
 
-            if account.source == .manual {
+            let canDeleteManagedCodex = account.provider == .codex
+                && !isActiveCodex
+                && CodexAccountSwitchService.isManagedAccount(account)
+
+            if account.source == .manual || canDeleteManagedCodex {
                 Button(role: .destructive) {
-                    settings.deleteManualAccount(id: account.id)
-                    appState.reloadAccountList()
-                    Task { await appState.refresh() }
+                    if account.source == .manual {
+                        settings.deleteManualAccount(id: account.id)
+                        appState.reloadAccountList()
+                        Task { await appState.refresh() }
+                    } else {
+                        Task { await appState.deleteManagedCodexAccount(account) }
+                    }
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 11))
@@ -1167,6 +1250,7 @@ private struct AccountEditorSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var appState = AppState.shared
 
     @State private var provider: TrackedProvider = .codex
     @State private var isAutoDiscovered = false
@@ -1231,6 +1315,48 @@ private struct AccountEditorSheet: View {
                     }
                 }
 
+                if provider == .codex && (isAutoDiscovered || authKind == .oauthToken) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(isAutoDiscovered ? "通过浏览器重新授权 OAuth（自动更新托管凭证）" : "浏览器 OAuth 一键登录（推荐，自动托管并免手动粘贴）")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer()
+                            if appState.isLoggingInCodex {
+                                Button("取消登录") {
+                                    appState.cancelCodexOAuthLogin()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Button("打开浏览器登录") {
+                                    validationError = nil
+                                    appState.startCodexOAuthLogin(customLabel: label) { result in
+                                        switch result {
+                                        case .success:
+                                            onSaved()
+                                            dismiss()
+                                        case .failure(let err):
+                                            validationError = err.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                        if let loginMsg = appState.codexLoginStatus, !loginMsg.isEmpty {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                                Text(loginMsg)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
                 if provider == .mimo {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -1277,7 +1403,12 @@ private struct AccountEditorSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消") {
+                    if appState.isLoggingInCodex {
+                        appState.cancelCodexOAuthLogin()
+                    }
+                    dismiss()
+                }
                     .keyboardShortcut(.cancelAction)
                 Button("保存") { save() }
                     .buttonStyle(.borderedProminent)

@@ -426,6 +426,12 @@ final class SettingsManager: ObservableObject {
         saveAccountStore()
     }
 
+    func removeAccountOverride(id: String) {
+        accountOverrides.removeValue(forKey: id)
+        KeychainStore.deleteSecret(for: Self.cookieKeychainKey(for: id))
+        saveAccountStore()
+    }
+
     func setAccountEnabled(_ isEnabled: Bool, for account: ProviderAccountConfig) {
         if account.source == .manual {
             if let idx = manualAccounts.firstIndex(where: { $0.id == account.id }) {
