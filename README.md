@@ -6,6 +6,12 @@ macOS 屏幕边缘毛玻璃组件，支持 **Codex、MiMo Token Plan、Kimi Code
 [![Download](https://img.shields.io/github/downloads/zhangsubo/token-use/total)](https://github.com/zhangsubo/token-use/releases/latest)
 [![License](https://img.shields.io/github/license/zhangsubo/token-use)](LICENSE)
 
+## Codex 登录
+
+在「多账号管理」中开启「自动扫描本机配置」，点击 Codex 旁的「使用本机账号」，即可复用 CLI 或桌面端保存在 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）的 OAuth 会话。此操作会启用该账号的额度统计，保留其他账号，不切换系统账号。新增账号时也可选择此入口，填写的备注会应用到当前本机账号。
+
+如果本机没有可用会话、刷新失败或需要添加其他账号，请选择「浏览器登录」，在 10 分钟内完成授权。已有账号的「重登」仍通过浏览器授权。
+
 ## 核心功能
 
 - **6 大平台 × 多账号配额 + 官方计费跨端对账**：
@@ -43,7 +49,7 @@ macOS 屏幕边缘毛玻璃组件，支持 **Codex、MiMo Token Plan、Kimi Code
 
 ### 方式一：从 Release 下载（推荐）
 
-[下载最新版本 v1.4.6 (TokenUse.zip)](https://github.com/zhangsubo/token-use/releases/latest) · [查看所有版本](https://github.com/zhangsubo/token-use/releases)
+[下载最新版本 v1.4.7 (TokenUse.zip)](https://github.com/zhangsubo/token-use/releases/latest) · [查看所有版本](https://github.com/zhangsubo/token-use/releases)
 
 1. 下载 `TokenUse.zip` 并解压得到 `TokenUse.app`
 2. 将 `TokenUse.app` 移动到 `~/Applications/` 或 `/Applications/`
@@ -72,7 +78,7 @@ TOKENUSE_DEBUG=1 swift run
 `build.sh` 支持注入版本号与构建号（CI 自动传入）：
 
 ```bash
-MARKETING_VERSION=1.4.6 BUILD_NUMBER=1 ./build.sh
+MARKETING_VERSION=1.4.7 BUILD_NUMBER=1 ./build.sh
 ```
 
 ## 项目结构
@@ -143,7 +149,7 @@ token-use/
 ## 发布流程
 
 ```bash
-git tag v1.4.6
+git tag v1.4.7
 git push origin main --tags
 ```
 

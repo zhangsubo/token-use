@@ -173,6 +173,39 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 只复用系统当前的 OAuth 账号，不切换系统账号，也不为同一会话创建手动账号。
+    func useLocalCodexSession(customLabel: String = "") throws -> String {
+        guard !isLoggingInCodex else { throw CodexOAuthLoginError.alreadyInProgress }
+        let settings = SettingsManager.shared
+        guard settings.enableAutoDiscovery else {
+            throw LocalCodexSessionError.discoveryDisabled
+        }
+        reloadAccountList()
+        guard let account = discoveredAccounts.first(where: {
+            $0.provider == .codex && $0.source == .autoDiscovered &&
+            $0.authKind == .oauthToken && activeCodexAccountIds.contains($0.id)
+        }), let path = account.credentialFilePath,
+           let root = AccountDiscoveryService.readJSONDictionary(at: URL(fileURLWithPath: path)),
+           CodexOAuthLoginService.canReuse(root) else {
+            throw LocalCodexSessionError.unavailable
+        }
+
+        let label = customLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !account.isEnabled || !label.isEmpty {
+            let existing = settings.accountOverrides[account.id]
+            try settings.updateDiscoveredAccountOverride(
+                accountID: account.id, customLabel: label.isEmpty ? existing?.customLabel : label,
+                isEnabled: true, customLogPath: existing?.customLogPath,
+                regionOrBaseURL: existing?.regionOrBaseURL, consoleCookie: nil
+            )
+        }
+        Task {
+            await ProviderQuotaService.shared.invalidateCodexTokenCache(for: account.id)
+            await refresh()
+        }
+        return settings.displayAccountLabel(label.isEmpty ? account.label : label)
+    }
+
     /// 启动内置 OpenAI OAuth 2.0 PKCE 浏览器登录并将账号直接保存至 TokenUse 托管库
     func startCodexOAuthLogin(
         activateAfterLogin: Bool = false,
@@ -181,7 +214,7 @@ final class AppState: ObservableObject {
     ) {
         guard !isLoggingInCodex else { return }
         isLoggingInCodex = true
-        codexLoginStatus = "请在浏览器完成 OpenAI 登录授权（等待回调 127.0.0.1:1455）..."
+        codexLoginStatus = "请在浏览器完成 OpenAI 登录授权（最多等待 \(CodexOAuthLoginService.timeoutMinutes) 分钟）..."
         errorMessage = nil
 
         codexLoginTask = Task { @MainActor [weak self] in

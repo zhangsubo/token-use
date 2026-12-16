@@ -14,6 +14,30 @@ struct CodexOAuthLoginResult: Sendable {
     let activatedAsSystemAccount: Bool
 }
 
+enum LocalCodexSessionError: LocalizedError {
+    case discoveryDisabled
+    case unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .discoveryDisabled: return "请在「多账号管理」中开启「自动扫描本机配置」。"
+        case .unavailable: return "未找到可用的本机 Codex 会话，请使用浏览器登录。"
+        }
+    }
+}
+
+extension CodexOAuthLoginService {
+    static func canReuse(_ root: [String: Any], now: Date = Date()) -> Bool {
+        guard let tokens = root["tokens"] as? [String: Any] else { return false }
+        if let refresh = tokens["refresh_token"] as? String,
+           !refresh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        guard let access = tokens["access_token"] as? String,
+              !access.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard let expiry = AccountDiscoveryService.extractJWTExpiration(access) else { return false }
+        return expiry > now.addingTimeInterval(60)
+    }
+}
+
 enum CodexOAuthLoginError: Error, LocalizedError, Sendable {
     case alreadyInProgress
     case portUnavailable(UInt16)
@@ -30,7 +54,7 @@ enum CodexOAuthLoginError: Error, LocalizedError, Sendable {
         case .portUnavailable(let port):
             return "本地回调端口 \(port) 已被占用，请关闭其他正在登录的 Codex / CLI 进程后重试"
         case .timeout:
-            return "等待浏览器授权超时（3 分钟），请重试"
+            return "等待浏览器授权超时（\(CodexOAuthLoginService.timeoutMinutes) 分钟），请重试"
         case .oauthRejected(let msg):
             return "OpenAI 授权被拒绝: \(msg)"
         case .invalidCallback(let msg):
@@ -46,6 +70,7 @@ enum CodexOAuthLoginError: Error, LocalizedError, Sendable {
 /// 原生 Swift 6 OpenAI OAuth 2.0 PKCE 浏览器登录服务（完全脱离外部工具，直接托管至 TokenUse）
 actor CodexOAuthLoginService {
     static let shared = CodexOAuthLoginService()
+    static let timeoutMinutes = 10
 
     private static let clientId = "app_EMoamEEZ73f0CkXaXp7hrann"
     private static let authorizeEndpoint = "https://auth.openai.com/oauth/authorize"
@@ -87,7 +112,7 @@ actor CodexOAuthLoginService {
         let code = try await Self.waitForAuthorizationCode(
             listeners: listenerSockets,
             expectedState: state,
-            timeoutSeconds: 180
+            timeoutSeconds: TimeInterval(Self.timeoutMinutes * 60)
         )
 
         let tokens = try await exchangeAuthorizationCode(code: code, verifier: verifier)

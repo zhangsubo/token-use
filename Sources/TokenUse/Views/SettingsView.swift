@@ -22,6 +22,7 @@ struct SettingsView: View {
     @ObservedObject private var resetNotifyService = ResetCreditNotificationService.shared
     @Environment(\.dismiss) private var dismiss
 
+    @State private var localCodexFeedback: String?
     @State private var selectedTab: SettingsTab = .accounts
     @State private var editingAccount: AccountEditSession?
     @State private var xiaomiLoginTarget: ProviderAccountConfig?
@@ -357,7 +358,21 @@ struct SettingsView: View {
                 Spacer()
 
                 if provider == .codex {
+                    if !appState.isLoggingInCodex {
+                        Button("使用本机账号") {
+                            do {
+                                let label = try appState.useLocalCodexSession()
+                                localCodexFeedback = "已选择本机账号 \(label)，已启用额度统计。"
+                            } catch {
+                                localCodexFeedback = error.localizedDescription
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .help("使用 Codex CLI 或桌面端当前登录的账号，并启用其额度统计")
+                    }
                     Button {
+                        localCodexFeedback = nil
                         if appState.isLoggingInCodex {
                             appState.cancelCodexOAuthLogin()
                         } else {
@@ -418,6 +433,12 @@ struct SettingsView: View {
                     )
                 }
                 .buttonStyle(.plain)
+            }
+
+            if provider == .codex, let localCodexFeedback, !appState.isLoggingInCodex {
+                Text(localCodexFeedback)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if provider == .codex, let loginMsg = appState.codexLoginStatus, !loginMsg.isEmpty {
@@ -1318,7 +1339,7 @@ private struct AccountEditorSheet: View {
                 if provider == .codex && (isAutoDiscovered || authKind == .oauthToken) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(isAutoDiscovered ? "通过浏览器重新授权 OAuth（自动更新托管凭证）" : "浏览器 OAuth 一键登录（推荐，自动托管并免手动粘贴）")
+                            Text(isAutoDiscovered ? "重新授权 OAuth" : "Codex 登录")
                                 .font(.system(size: 11.5, weight: .medium))
                             Spacer()
                             if appState.isLoggingInCodex {
@@ -1328,6 +1349,18 @@ private struct AccountEditorSheet: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             } else {
+                                if case .newManual = session {
+                                    Button("使用本机账号") {
+                                        do {
+                                            _ = try appState.useLocalCodexSession(customLabel: label)
+                                            dismiss()
+                                        } catch {
+                                            validationError = error.localizedDescription
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
                                 Button("打开浏览器登录") {
                                     validationError = nil
                                     appState.startCodexOAuthLogin(customLabel: label) { result in
@@ -1340,7 +1373,7 @@ private struct AccountEditorSheet: View {
                                         }
                                     }
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
                         }
